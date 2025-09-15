@@ -12,6 +12,14 @@ PluginProcessor::PluginProcessor()
                      #endif
                        )
 {
+	for (int i = 0; i < NUMBANDS; ++i)
+	{
+		sliders[i].setBandIndex(i);
+		sliders[i].addListener(this);
+	}
+    
+    pinkNoise = std::make_unique<PinkNoise>(0.5, 0.0f);
+    whiteNoise = std::make_unique<WhiteNoise>(0.25f);
 }
 
 PluginProcessor::~PluginProcessor()
@@ -88,7 +96,20 @@ void PluginProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     // Use this method as the place to do any pre-playback
     // initialisation that you need..
-    juce::ignoreUnused (sampleRate, samplesPerBlock);
+            
+    juce::dsp::ProcessSpec spec;
+    spec.sampleRate = sampleRate;
+    spec.maximumBlockSize = samplesPerBlock;
+    spec.numChannels = getTotalNumInputChannels();
+    
+    for(int i=0; i<NUMBANDS;++i)
+    {
+        auto & filter = filters[i];
+        
+        filter.prepare(spec);
+        *filter.state = *juce::dsp::IIR::Coefficients<float>::makePeakFilter(sampleRate, 440.0f, qFactor, 1.0f);
+        filter.reset();
+    }
 }
 
 void PluginProcessor::releaseResources()
@@ -136,18 +157,83 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     // this code if your algorithm always overwrites all the output channels.
     for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
         buffer.clear (i, 0, buffer.getNumSamples());
-
-    // This is the place where you'd normally do the guts of your plugin's
-    // audio processing...
-    // Make sure to reset the state if your inner loop is processing
-    // the samples and the outer loop is handling the channels.
-    // Alternatively, you can process the samples with the channels
-    // interleaved by keeping the same state.
-    for (int channel = 0; channel < totalNumInputChannels; ++channel)
+    
+    if(input == "Pink")
+        pinkNoise->fillBuffer(buffer);
+    if(input == "White")
+        whiteNoise->fillBuffer(buffer);
+    if(input == "File" && hasAudioFile())
     {
-        auto* channelData = buffer.getWritePointer (channel);
-        juce::ignoreUnused (channelData);
-        // ..do something to the data...
+        // Play audio file using buffer.copyFrom
+        auto numSamples = buffer.getNumSamples();
+        auto fileSamples = audioFileBuffer.getNumSamples();
+        auto remainingSamples = fileSamples - audioFilePosition;
+        auto samplesToCopy = juce::jmin(numSamples, remainingSamples);
+        
+        if (samplesToCopy > 0)
+        {
+            // Copy available samples from the file
+            for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
+            {
+                auto fileChannel = channel % audioFileBuffer.getNumChannels();
+                buffer.copyFrom(channel, 0, audioFileBuffer, fileChannel, audioFilePosition, samplesToCopy);
+            }
+            audioFilePosition += samplesToCopy;
+        }
+        
+        // Handle remaining samples in the buffer
+        if (samplesToCopy < numSamples)
+        {
+            if (isLooping)
+            {
+                // Reset position and copy remaining samples from the beginning
+                audioFilePosition = 0;
+                auto remainingBufferSamples = numSamples - samplesToCopy;
+                auto samplesFromStart = juce::jmin(remainingBufferSamples, fileSamples);
+                
+                for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
+                {
+                    auto fileChannel = channel % audioFileBuffer.getNumChannels();
+                    buffer.copyFrom(channel, samplesToCopy, audioFileBuffer, fileChannel, 0, samplesFromStart);
+                }
+                audioFilePosition = samplesFromStart;
+            }
+            else
+            {
+                // Clear remaining samples
+                for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
+                {
+                    buffer.clear(channel, samplesToCopy, numSamples - samplesToCopy);
+                }
+            }
+        }
+    }
+    
+    juce::dsp::AudioBlock<float> block(buffer);
+    juce::dsp::ProcessContextReplacing<float> context(block);
+    
+    // Process filters
+    for(auto & filter : filters)
+        filter.process(context);
+    
+    // Accumulate mono into FIFO for spectrum analysis (post-filter)
+    if (! fifoReady.load())
+    {
+        auto* left  = buffer.getReadPointer(0);
+        auto* right = buffer.getNumChannels() > 1 ? buffer.getReadPointer(1) : nullptr;
+        const int num = buffer.getNumSamples();
+
+        for (int i = 0; i < num; ++i)
+        {
+            const float mono = right ? 0.5f * (left[i] + right[i]) : left[i];
+            fifoBuffer[(fifoWriteIndex++) % fftSize] = mono;
+            if (fifoWriteIndex >= fftSize)
+            {
+                fifoWriteIndex = 0;
+                fifoReady.store(true);
+                break; // leave remaining samples for next block
+            }
+        }
     }
 }
 
@@ -159,7 +245,7 @@ bool PluginProcessor::hasEditor() const
 
 juce::AudioProcessorEditor* PluginProcessor::createEditor()
 {
-    return new PluginEditor (*this);
+    return new GraphicEqPluginEditor (*this);
 }
 
 //==============================================================================
@@ -183,4 +269,144 @@ void PluginProcessor::setStateInformation (const void* data, int sizeInBytes)
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
     return new PluginProcessor();
+}
+
+void PluginProcessor::runQuiz(bool quizStarted, float dB)
+{
+    if(quizStarted)
+    {
+        if(correctSlider)
+            correctSlider->markSliderCorrect(false);
+        juce::Random random;
+        randomFilterID = random.nextInt(NUMBANDS);
+        
+        auto & filter = filters[randomFilterID];
+        
+        *filter.state = *juce::dsp::IIR::Coefficients<float>::makePeakFilter(getSampleRate(), eqFrequencies[randomFilterID], qFactor, juce::Decibels::decibelsToGain(dB));
+    }
+    else
+        correctSlider->markSliderCorrect(true);
+    
+    quizIsRunning = quizStarted;
+}
+
+void PluginProcessor::sliderValueChanged(juce::Slider* slider)
+{
+    for (auto i=0; i<sliders.size(); ++i)
+        if(slider == &sliders[i])
+        {
+            auto db = sliders[i].getValue();
+            auto gain = juce::Decibels::decibelsToGain(db);
+            auto & filter = filters[i];
+            
+            if(quizIsRunning && i == randomFilterID)
+            {
+                correctSlider = dynamic_cast<RackEqSlider *>(slider);
+                runQuiz(false);
+            }
+            
+            *filter.state = *juce::dsp::IIR::Coefficients<float>::makePeakFilter(getSampleRate(), eqFrequencies[i], qFactor,gain);
+        }
+}
+
+void PluginProcessor::buttonClicked (juce::Button* button)
+{    
+    auto buttonText = button->getButtonText();
+    
+    if(buttonText == "Start")
+    {
+        if(correctSlider)
+            correctSlider->markSliderCorrect(false);
+        runQuiz(true, 12.0f);
+        return;
+    }
+    
+    input = buttonText;
+}
+
+void PluginProcessor::randomGain(float dB)
+{
+    juce::ignoreUnused(dB);
+}
+
+void PluginProcessor::buttonStateChanged (juce::Button* button)
+{
+    juce::ignoreUnused(button);
+}
+
+bool PluginProcessor::pullNextFifoBlock(float* dest, int numSamples)
+{
+    if (! fifoReady.load() || numSamples > fftSize)
+        return false;
+
+    // Copy a contiguous window starting at 0 (the writer resets to 0 when ready)
+    // This keeps things simple; a more robust ring-buffer strategy can be added later
+    std::memcpy(dest, fifoBuffer.data(), static_cast<size_t>(numSamples) * sizeof(float));
+    fifoReady.store(false);
+    return true;
+}
+
+void PluginProcessor::loadAudioFile(const juce::File& file)
+{
+    if (!file.exists())
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+            "File Not Found",
+            "The selected file does not exist.");
+        return;
+    }
+    
+    juce::AudioFormatManager formatManager;
+    formatManager.registerBasicFormats();
+    
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
+    
+    if (reader != nullptr)
+    {
+        auto duration = (double)reader->lengthInSamples / reader->sampleRate;
+        
+        // Limit file length to 10 minutes to avoid memory issues
+        if (duration > 600.0)
+        {
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+                "File Too Long",
+                "Audio file is too long. Please select a file shorter than 10 minutes.");
+            return;
+        }
+        
+        // Check if file has valid audio data
+        if (reader->lengthInSamples <= 0 || reader->numChannels <= 0)
+        {
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+                "Invalid Audio Data",
+                "The selected file contains no valid audio data.");
+            return;
+        }
+        
+        // Load the audio file at its original sample rate
+        audioFileBuffer.setSize((int)reader->numChannels, (int)reader->lengthInSamples);
+        reader->read(&audioFileBuffer, 0, (int)reader->lengthInSamples, 0, true, true);
+        
+        audioFilePosition = 0;
+        loadedFileName = file.getFileName();
+        fileDuration = duration;
+        
+        // Notify the editor that a file was loaded
+        sendChangeMessage();
+    }
+    else
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+            "Invalid File",
+            "Could not load the selected audio file. Please check the file format.\n\nSupported formats: WAV, AIFF, MP3, FLAC, OGG");
+    }
+}
+
+void PluginProcessor::clearAudioFile()
+{
+    audioFileBuffer.setSize(0, 0);
+    audioFilePosition = 0;
+    loadedFileName = "";
+    fileDuration = 0.0;
+    sendChangeMessage();
 }
